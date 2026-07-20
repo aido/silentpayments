@@ -1,0 +1,16 @@
+[project]
+name = "silentpayments"
+version = "0.1.0"
+description = "A lightweight, experimental Python plug-in for Core Lightning (CLN) that introduces BIP352 (Silent Payments) support directly to your node."
+readme = "README.md"
+requires-python = ">=3.13"
+
+dependencies = ["pyln-client>=26.6.5"]
+
+[dependency-groups]
+dev = [
+    "pyln-client>=26.6.5",
+    "bip-utils>=2.12.1",
+    "bip32>=5.0.0",
+    "pytest>=9.1.1",
+]
