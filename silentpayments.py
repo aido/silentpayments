@@ -44,8 +44,13 @@ BITCOIN_CLI_ARGS = ["bitcoin-cli"]
 def _init_db(plugin):
     """Sets up the SQLite database to track our Silent Payment UTXOs."""
     db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=10.0)
     cursor = conn.cursor()
+
+    # Enable Write-Ahead Logging for concurrent read/writes
+    cursor.execute("PRAGMA journal_mode=WAL;")
+    cursor.execute("PRAGMA synchronous=NORMAL;")
+
     # Create a table for our UTXOs
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS utxos (
