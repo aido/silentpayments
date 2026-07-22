@@ -401,7 +401,7 @@ def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend
             except ValueError:
                 pass
         
-        # BIP-352 outpoint serialization:
+        # BIP-352 outpoint serialisation:
         # txid (little-endian) || vout (uint32 little-endian)
         txid_bytes = bytes.fromhex(vin['txid'])[::-1]
         vout_bytes = vin['vout'].to_bytes(4, 'little')
@@ -511,28 +511,61 @@ def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend
 
     return matches
 
+_reconcile_lock = threading.Lock()
+
 def _reconcile_utxos(plugin):
-    """Reconcile our UTXOs against the chain state to handle reorgs and external spends."""
-    db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
-    if not os.path.exists(db_path):
+    """Reconcile wallet UTXOs against Bitcoin Core UTXO state."""
+    if not _reconcile_lock.acquire(blocking=False):
+        plugin.log("Reconciliation already in progress.")
         return
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
+
     try:
-        cursor.execute("SELECT txid, vout FROM utxos WHERE status IN (0, 2)")
-        rows = cursor.fetchall()
-        for txid, vout in rows:
-            try:
-                res = _bitcoin_rpc(plugin, 'gettxout', [str(txid), str(vout)])
-                if not res: # Empty means not in UTXO set
-                    cursor.execute("UPDATE utxos SET status = 3 WHERE txid = ? AND vout = ?", (txid, vout))
-            except Exception:
-                pass
-        conn.commit()
-    except Exception as e:
-        plugin.log(f"Reconciliation error: {e}")
+        plugin.log("Starting UTXO reconciliation...")
+
+        db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
+        if not os.path.exists(db_path):
+            return
+
+        conn = sqlite3.connect(db_path, timeout=30)
+        cursor = conn.cursor()
+
+        try:
+            cursor.execute(
+                "SELECT txid, vout, status FROM utxos WHERE status IN (0, 2, 3)"
+            )
+            for txid, vout, status in cursor.fetchall():
+                try:
+                    res = _bitcoin_rpc(
+                        plugin,
+                        "gettxout",
+                        [txid, vout, True]
+                    )
+                    if res:
+                        if status == 3:
+                            cursor.execute(
+                                """
+                                UPDATE utxos
+                                SET status = 0
+                                WHERE txid = ? AND vout = ?
+                                """,
+                                (txid, vout)
+                            )
+                    else:
+                        cursor.execute(
+                            """
+                            UPDATE utxos
+                            SET status = 3
+                            WHERE txid = ? AND vout = ?
+                            """,
+                            (txid, vout)
+                        )
+                except Exception as e:
+                    plugin.log(f"Failed checking {txid}:{vout}: {e}")
+            conn.commit()
+        finally:
+            conn.close()
     finally:
-        conn.close()
+        _reconcile_lock.release()
 
 def _get_labels(plugin):
     """Loads labels from the DB once."""
@@ -599,11 +632,6 @@ def _process_block_background(plugin, height, block_hash):
                 plugin.log(f"Deadly! Found {amount} sats for us in tx {tx['txid']}")
                 _save_utxo(plugin, tx['txid'], vout_idx, amount, pubkey_hex, tweak_hex, height, block_hash)
                 match_count += 1
-
-    try:
-        _reconcile_utxos(plugin)
-    except Exception as e:
-        plugin.log(f"Failed to reconcile UTXOs after block {height}: {e}", level="error")
 
     plugin.log(f"Finished scanning block {height}. Found {match_count} payments.")
 
@@ -690,6 +718,10 @@ def _run_rescan(plugin, start_height, end_height):
             plugin.log(f"Error rescanning block {height}: {e}", level="error")
 
     plugin.log(f"Rescan was an absolutely massive success! Caught up to block {end_height}.")
+
+    t = threading.Thread(target=_reconcile_utxos, args=(plugin,))
+    t.daemon = True
+    t.start()
 
 def _get_dynamic_feerate(plugin, feerate_param="normal"):
     """
@@ -846,9 +878,13 @@ def on_block_added(plugin, block_added, **kwargs):
     block_hash = block_added.get('hash')
     height = block_added.get('height')
 
-    t = threading.Thread(target=_process_block_background, args=(plugin, height, block_hash))
-    t.daemon = True
-    t.start()
+    tb = threading.Thread(target=_process_block_background, args=(plugin, height, block_hash))
+    tb.daemon = True
+    tb.start()
+
+    tr = threading.Thread(target=_reconcile_utxos, args=(plugin,))
+    tr.daemon = True
+    tr.start()
 
 @plugin.method("spnewaddr")
 def sp_newaddr(plugin, **kwargs):
