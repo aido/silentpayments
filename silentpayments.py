@@ -2,15 +2,16 @@
 
 import os
 import threading
-import subprocess
 import json
-import hashlib
+import urllib.request
 import sqlite3
 import decimal
+import base64
+import base58
+import hashlib
+from bip32 import BIP32
 from pyln.client import Plugin
 from coincurve import PublicKey, PrivateKey
-from bip32 import BIP32
-import base58
 
 plugin = Plugin()
 
@@ -39,7 +40,6 @@ SCAN_PRIV = None
 SPEND_PRIV = None
 SPEND_PUB = None
 SP_ADDRESS = None
-BITCOIN_CLI_ARGS = ["bitcoin-cli"]
 
 def _init_db(plugin):
     """Sets up the SQLite database to track our Silent Payment UTXOs."""
@@ -131,6 +131,70 @@ def _bech32m_encode(hrp, data):
     polymod = _bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ BECH32M_CONST
     checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
     return hrp + '1' + ''.join([BECH32M_CHARSET[d] for d in (data + checksum)])
+
+import urllib.request
+import json
+import base64
+
+def _bitcoin_rpc(plugin, method, params=None):
+    """
+    Self-contained HTTP JSON-RPC client for bitcoind.
+    Fetches and caches CLN configs automatically on first execution.
+    """
+    if params is None:
+        params = []
+
+    # Cache config on the plugin instance to avoid calling listconfigs repeatedly
+    if not hasattr(plugin, '_bitcoind_config'):
+        configs = plugin.rpc.listconfigs().get('configs', {})
+
+        def get_conf(k):
+            v = configs.get(k)
+            return (v.get('value_str') or v.get('value_int') or v.get('value_bool')) if isinstance(v, dict) else v
+
+        net = get_conf('network') or 'bitcoin'
+        default_port = 18332 if net == 'testnet' else (38332 if net in ['signet', 'testnet4'] else 8332)
+
+        host = get_conf('bitcoin-rpcconnect') or '127.0.0.1'
+        port = int(get_conf('bitcoin-rpcport') or default_port)
+        user = get_conf('bitcoin-rpcuser') or ''
+        pwd = get_conf('bitcoin-rpcpassword') or ''
+
+        auth_header = None
+        if user and pwd:
+            auth_bytes = f"{user}:{pwd}".encode('utf-8')
+            auth_header = "Basic " + base64.b64encode(auth_bytes).decode('utf-8')
+
+        plugin._bitcoind_config = (f"http://{host}:{port}", auth_header)
+
+    url, auth_header = plugin._bitcoind_config
+
+    payload = json.dumps({
+        "jsonrpc": "1.0",
+        "id": "cln_sp_plugin",
+        "method": method,
+        "params": params
+    }).encode('utf-8')
+
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+    if auth_header:
+        req.add_header("Authorization", auth_header)
+
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            res = json.loads(response.read().decode('utf-8'))
+            if res.get('error'):
+                raise RuntimeError(f"RPC Error ({method}): {res['error']}")
+            return res['result']
+    except urllib.error.HTTPError as e:
+        body = e.read().decode('utf-8')
+        try:
+            msg = json.loads(body).get('error', {}).get('message', body)
+        except Exception:
+            msg = body
+        raise RuntimeError(f"Bitcoin RPC HTTP {e.code} ({method}): {msg}")
+    except Exception as e:
+        raise RuntimeError(f"Failed connection to bitcoind ({method}): {e}")
 
 def _tagged_hash(tag: str, msg: bytes) -> bytes:
     """Generates a standard BIP 340 tagged hash."""
@@ -458,9 +522,8 @@ def _reconcile_utxos(plugin):
         cursor.execute("SELECT txid, vout FROM utxos WHERE status IN (0, 2)")
         rows = cursor.fetchall()
         for txid, vout in rows:
-            cmd = BITCOIN_CLI_ARGS + ['gettxout', txid, str(vout)]
             try:
-                res = subprocess.check_output(cmd).decode('utf-8').strip()
+                res = _bitcoin_rpc(plugin, 'gettxout', [str(txid), str(vout)])
                 if not res: # Empty means not in UTXO set
                     cursor.execute("UPDATE utxos SET status = 3 WHERE txid = ? AND vout = ?", (txid, vout))
             except Exception:
@@ -486,29 +549,11 @@ def _get_labels(plugin):
     return prepared_labels
     
 def _process_block_background(plugin, height, block_hash):
-    """Fetches the block via subprocess and scans it in a background thread."""
+    """Fetches the block and scans it in a background thread."""
     if not SCAN_PRIV or not SPEND_PUB:
         return # Keys haven't initialised yet
 
-    try:
-        # ======================================================================
-        # NOTE: Why subprocess and not CLN's internal `bcli` plug-in?
-        # ======================================================================
-        # CLN's `bcli` is completely locked down. It only exposes 5 hardcoded
-        # commands to the RPC interface. Worse, for block fetching, its internal
-        # C code strictly hardcodes `getblock` to verbosity "0" (raw hex).
-        # For BIP 352 Silent Payments, we need verbosity "3" so bitcoind
-        # resolves the prevout scriptPubKeys for all inputs automatically.
-        # ======================================================================
-        cmd = BITCOIN_CLI_ARGS + ['getblock', block_hash, '3']
-        raw_json = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-        block_data = json.loads(raw_json.decode('utf-8'))
-    except subprocess.CalledProcessError as e:
-        plugin.log(f"Ah shite, bitcoin-cli failed: {e.output.decode('utf-8').strip()}", level="error")
-        return
-    except json.JSONDecodeError:
-        plugin.log(f"Failed to parse JSON from bitcoin-cli for block {height}", level="error")
-        return
+    block_data = _bitcoin_rpc(plugin, 'getblock', [block_hash, 3])
 
     if not block_data or 'tx' not in block_data:
         plugin.log(f"Block {height} came back empty.", level="warn")
@@ -620,9 +665,7 @@ def _run_rescan(plugin, start_height, end_height):
     """Background worker that loops through historical blocks."""
     if not end_height:
         try:
-            cmd = BITCOIN_CLI_ARGS + ['getblockcount']
-            raw = subprocess.check_output(cmd)
-            end_height = int(raw.decode('utf-8').strip())
+            end_height = _bitcoin_rpc(plugin, 'getblockcount')
         except Exception as e:
             plugin.log(f"Rescan failed to get current block height: {e}", level="error")
             return
@@ -633,8 +676,7 @@ def _run_rescan(plugin, start_height, end_height):
     for height in range(start_height, end_height + 1):
         try:
             # Get the block hash for this height
-            cmd_hash = BITCOIN_CLI_ARGS + ['getblockhash', str(height)]
-            block_hash = subprocess.check_output(cmd_hash).decode('utf-8').strip()
+            block_hash = _bitcoin_rpc(plugin, 'getblockhash', [int(height)])
 
             # Feed it into our existing scanner function
             _process_block_background(plugin, height, block_hash)
@@ -671,10 +713,7 @@ def _get_dynamic_feerate(plugin, feerate_param="normal"):
         target_blocks = 144
 
     try:
-        cmd = BITCOIN_CLI_ARGS + ['estimatesmartfee', str(target_blocks)]
-        raw_json = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
-        est_data = json.loads(raw_json.decode('utf-8'))
-
+        est_data = _bitcoin_rpc(plugin, 'estimatesmartfee', [int(target_blocks)])
         if 'feerate' not in est_data:
             plugin.log(f"estimatesmartfee failed, falling back to 10 sat/vB. Result: {est_data}", level="warn")
             return 10
@@ -754,8 +793,7 @@ def _create_and_sign_tx(plugin, cursor, destination: str, satoshi: int, feerate_
         change_sats = 0
 
     # Create the raw transaction
-    cmd_create = BITCOIN_CLI_ARGS + ['createrawtransaction', json.dumps(inputs), json.dumps(outputs)]
-    raw_tx = subprocess.check_output(cmd_create).decode('utf-8').strip()
+    raw_tx = _bitcoin_rpc(plugin, 'createrawtransaction', [inputs, outputs])
 
     # Prepare the Private Keys and UTXO info for signing
     network = plugin.rpc.getinfo().get('network', 'bitcoin')
@@ -772,17 +810,8 @@ def _create_and_sign_tx(plugin, cursor, destination: str, satoshi: int, feerate_
             "amount": amount / 100_000_000
         })
 
-    # Sign it by pushing keys via standard input for secure process isolation
-    cmd_sign = BITCOIN_CLI_ARGS + ['-stdin', 'signrawtransactionwithkey']
-    stdin_data = f"{raw_tx}\n{json.dumps(wifs)}\n{json.dumps(prevtxs)}\n"
-
-    sign_process = subprocess.Popen(cmd_sign, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    stdout, stderr = sign_process.communicate(input=stdin_data.encode('utf-8'))
-
-    if sign_process.returncode != 0:
-        raise RuntimeError(f"Failed to sign tx: {stderr.decode('utf-8')}")
-
-    sign_result = json.loads(stdout.decode('utf-8'))
+    # Call signrawtransactionwithkey directly over HTTP JSON-RPC
+    sign_result = _bitcoin_rpc(plugin, "signrawtransactionwithkey", [raw_tx, wifs, prevtxs])
 
     if not sign_result.get('complete'):
         raise RuntimeError("Failed to sign the transaction fully.", sign_result)
@@ -790,60 +819,20 @@ def _create_and_sign_tx(plugin, cursor, destination: str, satoshi: int, feerate_
     signed_tx = sign_result['hex']
 
     # Test mempool acceptance before concluding the selection
-    cmd_test = BITCOIN_CLI_ARGS + ['testmempoolaccept', json.dumps([signed_tx])]
-    test_res_raw = subprocess.check_output(cmd_test)
-    test_res = json.loads(test_res_raw.decode('utf-8'))
+    test_res = _bitcoin_rpc(plugin, 'testmempoolaccept', [[signed_tx]])
+
     if not test_res[0].get('allowed'):
         raise RuntimeError(f"Transaction failed mempool acceptance: {test_res[0].get('reject-reason')}")
 
     # Decode it so we have the txid and vout indices easily accessible
-    cmd_decode = BITCOIN_CLI_ARGS + ['decoderawtransaction', signed_tx]
-    decoded_tx = json.loads(subprocess.check_output(cmd_decode).decode('utf-8'))
+    decoded_tx = _bitcoin_rpc(plugin, 'decoderawtransaction', [str(signed_tx)])
 
     return signed_tx, decoded_tx, selected_utxos, estimated_fee, change_sats
 
 @plugin.init()
 def init(options, configuration, plugin, **kwargs):
-    global BITCOIN_CLI_ARGS
-
     # Initialise the SQLite database
     _init_db(plugin)
-
-    try:
-        # Ask CLN for all its internal configurations
-        config_resp = plugin.rpc.listconfigs()
-        configs = config_resp.get('configs', config_resp)
-
-        def get_conf(key):
-            if key in configs:
-                val = configs[key]
-                if isinstance(val, dict):
-                    return val.get('value_str') or val.get('value_int') or val.get('value_bool')
-                return val
-            return None
-
-        # Grab the executable path
-        cli_path = get_conf('bitcoin-cli')
-        if cli_path:
-            BITCOIN_CLI_ARGS = [str(cli_path)]
-
-        # Append parameters dynamically
-        for key, flag in [
-            ('bitcoin-datadir', '-datadir'),
-            ('bitcoin-rpcconnect', '-rpcconnect'),
-            ('bitcoin-rpcport', '-rpcport'),
-            ('bitcoin-rpcuser', '-rpcuser'),
-            ('bitcoin-rpcpassword', '-rpcpassword')
-        ]:
-            val = get_conf(key)
-            if val:
-                BITCOIN_CLI_ARGS.append(f"{flag}={val}")
-
-        safe_log = [arg if not arg.startswith('-rpcpassword') else '-rpcpassword=****' for arg in BITCOIN_CLI_ARGS]
-        plugin.log(f"Configured bitcoin-cli command: {' '.join(safe_log)}")
-
-    except Exception as e:
-        plugin.log(f"Couldn't fetch configs from CLN, falling back to default bitcoin-cli: {e}", level="warn")
 
     try:
         # Setup the keys
@@ -959,8 +948,7 @@ def sp_withdraw(plugin, destination: str, satoshi: int, feerate: str = "normal",
         conn.commit()
 
         # Broadcast it to the mempool
-        cmd_send = BITCOIN_CLI_ARGS + ['sendrawtransaction', signed_tx]
-        txid_broadcast = subprocess.check_output(cmd_send).decode('utf-8').strip()
+        txid_broadcast = _bitcoin_rpc(plugin, 'sendrawtransaction', [str(signed_tx)])
 
         return {
             "status": "Success! Transaction broadcasted.",
@@ -976,8 +964,6 @@ def sp_withdraw(plugin, destination: str, satoshi: int, feerate: str = "normal",
             return {"error": str(e)}
         elif isinstance(e, RuntimeError):
             return {"error": e.args[0], "details": e.args[1] if len(e.args) > 1 else None}
-        elif isinstance(e, subprocess.CalledProcessError):
-            return {"error": "bitcoin-cli failed", "output": getattr(e, 'output', b'').decode('utf-8')}
         else:
             return {"error": str(e)}
     finally:
@@ -1021,9 +1007,7 @@ def sp_fundchannel(plugin, node_id: str, satoshi: int, feerate: str = "normal", 
         txid = decoded_tx['txid']
 
         # Construct a PSBT as required by modern CLN
-        cmd_psbt = BITCOIN_CLI_ARGS + ['converttopsbt', signed_tx]
-        psbt_hex = subprocess.check_output(cmd_psbt).decode('utf-8').strip()
-
+        psbt_hex = _bitcoin_rpc(plugin, 'converttopsbt', [str(signed_tx)])
         # Tell CLN the funding transaction is locked in
         plugin.rpc.fundchannel_complete(id=node_id, psbt=psbt_hex)
 
@@ -1037,8 +1021,7 @@ def sp_fundchannel(plugin, node_id: str, satoshi: int, feerate: str = "normal", 
             plugin.rpc.sendpsbt(psbt=psbt_hex)
         except Exception:
             # Fallback to direct raw broadcast if plugin.rpc.sendpsbt fails
-            cmd_send = BITCOIN_CLI_ARGS + ['sendrawtransaction', signed_tx]
-            subprocess.check_output(cmd_send)
+            txid_broadcast = _bitcoin_rpc(plugin, 'sendrawtransaction', [str(signed_tx)])
 
         return {
             "status": "Deadly! Channel funded directly from Silent Payments.",
@@ -1059,8 +1042,6 @@ def sp_fundchannel(plugin, node_id: str, satoshi: int, feerate: str = "normal", 
             return {"error": str(e)}
         elif isinstance(e, RuntimeError):
             return {"error": e.args[0], "details": e.args[1] if len(e.args) > 1 else None}
-        elif isinstance(e, subprocess.CalledProcessError):
-            return {"error": "bitcoin-cli failed", "output": getattr(e, 'output', b'').decode('utf-8')}
         else:
             return {"error": str(e)}
     finally:

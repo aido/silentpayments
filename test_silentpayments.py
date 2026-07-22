@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 
-import json
 import pytest
+import json
 import copy
 from coincurve import PublicKey, PrivateKey
-import json
 
 # Import the internal functions from the plugin script
 from silentpayments import SECP256K1_N, _calculate_silent_payment, _get_ecdh_point, _tagged_hash

@@ -1,4 +1,4 @@
-# CLN Silent Payments Plug-in (Experimental ⚠️)
+# CLN Silent Payments Plug-in (⚠️ Experimental)
 
 A lightweight, experimental Python plug-in for Core Lightning (CLN) that introduces BIP352 (Silent Payments) support directly to your node.
 
@@ -24,11 +24,6 @@ A lightweight, experimental Python plug-in for Core Lightning (CLN) that introdu
 
 * **Python 3.13+**
 * **Core Lightning (CLN)** running and fully synced.
-* **Bitcoin Core (`bitcoind`)** running with `bitcoin-cli` accessible.
-
-> [!NOTE]
-> The plug-in relies on CLN's configurations like `bitcoin-datadir` and `bitcoin-rpcport` to locate and use `bitcoin-cli` for block scanning and fee estimation.
-
 
 ## Installation
 
@@ -45,7 +40,7 @@ A lightweight, experimental Python plug-in for Core Lightning (CLN) that introdu
    chmod +x silent_payments.py
    ```
 
-4. **Start the plugin**
+4. **Start the plug-in**
    You can start it dynamically via the CLN command line:
    ```bash
    lightning-cli plugin start /absolute/path/to/silent_payments
@@ -60,12 +55,11 @@ A lightweight, experimental Python plug-in for Core Lightning (CLN) that introdu
 ## How it Works
 
 * **Database Isolation:** The plug-in creates its own `silentpayments.sqlite3` database in your `lightning_dir` to safely track UTXOs, spends, and labels without touching the main CLN database.
-* **Background Scanning:** As new blocks arrive, the plug-in fires up `bitcoin-cli getblock <hash> 3` and scans them in a background thread to spot any payments matching your derived Silent Payment address.
-* **Dynamic Fee Selection:** Built-in integration with `bitcoin-cli estimatesmartfee` handles custom fee rates dynamically (supporting "urgent", "normal", or "slow" targets).
+* **Background Scanning:** As new blocks arrive, the plug-in scans them in a background thread to spot any payments matching your derived Silent Payment address.
+* **Dynamic Fee Selection:** Built-in integration with Bitcoin's `estimatesmartfee` RPC call  handles custom fee rates dynamically (supporting "urgent", "normal", or "slow" targets).
 
 > [!NOTE]
-> The plug-in must call `bitcoin-cli` directly instead of using CLN's built-in `bcli` wrapper, because `bcli` does not currently support the verbosity level `3` required to fetch full transaction details.
-
+> Instead of using CLN's built-in `bcli` wrapper the plug-in must use its own self-contained HTTP JSON-RPC client for bitcoind (the `_bitcoin_rpc` method) because `bcli` does not currently support the verbosity level `3` required to fetch full transaction details.
 
 ## Usage
 
