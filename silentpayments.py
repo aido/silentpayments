@@ -2,6 +2,7 @@
 
 import os
 import threading
+import queue
 import json
 import urllib.request
 import sqlite3
@@ -516,7 +517,6 @@ def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend
     return matches
 
 _reconcile_lock = threading.Lock()
-
 def _reconcile_utxos(plugin):
     """Reconcile wallet UTXOs against Bitcoin Core UTXO state."""
     if not _reconcile_lock.acquire(blocking=False):
@@ -585,8 +585,8 @@ def _get_labels(plugin):
     conn.close()
     return prepared_labels
     
-def _process_block_background(plugin, height, block_hash):
-    """Fetches the block and scans it in a background thread."""
+def _process_block(plugin, height, block_hash):
+    """Fetches the block and scans it."""
     if not SCAN_PRIV or not SPEND_PUB:
         return # Keys haven't initialised yet
 
@@ -694,7 +694,7 @@ def _save_utxo(plugin, txid, vout, satoshi, pubkey, tweak_hex, block_height, blo
     plugin.log(f"Saved UTXO to DB: {satoshi} sats in {txid}:{vout}")
 
 def _run_rescan(plugin, start_height, end_height):
-    """Background worker that loops through historical blocks."""
+    """ Worker that loops through historical blocks."""
     if not end_height:
         try:
             end_height = _bitcoin_rpc(plugin, 'getblockcount')
@@ -704,28 +704,9 @@ def _run_rescan(plugin, start_height, end_height):
 
     plugin.log(f"Starting rescan from block {start_height} to {end_height}. This might take a while...")
 
-    blocks_scanned = 0
     for height in range(start_height, end_height + 1):
-        try:
-            # Get the block hash for this height
-            block_hash = _bitcoin_rpc(plugin, 'getblockhash', [int(height)])
-
-            # Feed it into our existing scanner function
-            _process_block_background(plugin, height, block_hash)
-
-            blocks_scanned += 1
-            # Log a heartbeat every 100 blocks so we know it hasn't died
-            if blocks_scanned % 100 == 0:
-                plugin.log(f"Rescan progress: Scanned up to block {height}...")
-
-        except Exception as e:
-            plugin.log(f"Error rescanning block {height}: {e}", level="error")
-
-    plugin.log(f"Rescan was an absolutely massive success! Caught up to block {end_height}.")
-
-    t = threading.Thread(target=_reconcile_utxos, args=(plugin,))
-    t.daemon = True
-    t.start()
+        block_hash = _bitcoin_rpc(plugin, 'getblockhash', [int(height)])
+        _scan_queue.put((height, block_hash))
 
 def _get_dynamic_feerate(plugin, feerate_param="normal"):
     """
@@ -880,26 +861,47 @@ def _create_and_sign_tx(plugin, cursor, destination: str, satoshi: int, feerate_
 
     return signed_tx, decoded_tx, selected_utxos, estimated_fee, change_sats
 
+_scan_queue = queue.Queue()
+def _scan_worker(plugin):
+    while True:
+        height, block_hash = _scan_queue.get()
+
+        try:
+            _process_block(plugin, height, block_hash)
+        except Exception as e:
+            plugin.log(f"Scanner failed: {e}")
+        finally:
+            _scan_queue.task_done()
+
 @plugin.init()
 def init(options, configuration, plugin, **kwargs):
     # Initialise the SQLite database
     _init_db(plugin)
 
     try:
-        # Setup the keys
-        _setup_node_keys(plugin)
+        try:
+            # Setup the keys
+            _setup_node_keys(plugin)
+        except Exception as e:
+            plugin.log(f"Couldn't derive the silent payment keys: {e}", level="warn")
+
+        worker = threading.Thread(
+            target=_scan_worker,
+            args=(plugin,),
+            daemon=True
+        )
+        worker.start()
+
         plugin.log("Silent Payments plug-in is awake and listening!")
     except Exception as e:
-        plugin.log(f"Couldn't derive the silent payment keys: {e}", level="warn")
+        plugin.log(f"Couldn't start silent payment plug-in: {e}", level="warn")
 
 @plugin.subscribe("block_added")
 def on_block_added(plugin, block_added, **kwargs):
     block_hash = block_added.get('hash')
     height = block_added.get('height')
 
-    tb = threading.Thread(target=_process_block_background, args=(plugin, height, block_hash))
-    tb.daemon = True
-    tb.start()
+    _scan_queue.put((height, block_hash))
 
     tr = threading.Thread(target=_reconcile_utxos, args=(plugin,))
     tr.daemon = True
@@ -964,10 +966,7 @@ def sp_rescan(plugin, start_height: int, end_height: int = None, **kwargs):
     except ValueError:
         return {"error": "Heights must be integers."}
 
-    # Kick off the background thread so we don't block CLN
-    t = threading.Thread(target=_run_rescan, args=(plugin, start_height, end_height))
-    t.daemon = True
-    t.start()
+    _run_rescan(plugin, start_height, end_height)
 
     return {
         "status": "Rescan started in the background.",

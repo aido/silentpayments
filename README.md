@@ -1,4 +1,5 @@
-# CLN Silent Payments Plug-in (⚠️ Experimental)
+# CLN Silent Payments Plug-in
+# ⚠️ Experimental
 
 A lightweight, experimental Python plug-in for Core Lightning (CLN) that introduces BIP352 (Silent Payments) support directly to your node.
 
