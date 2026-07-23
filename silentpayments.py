@@ -44,58 +44,77 @@ SP_ADDRESS = None
 
 def _init_db(plugin):
     """Sets up the SQLite database to track our Silent Payment UTXOs."""
-    db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
-    conn = sqlite3.connect(db_path, timeout=10.0)
-    cursor = conn.cursor()
+    with _get_db(plugin) as conn:
+        cursor = conn.cursor()
 
-    # Enable Write-Ahead Logging for concurrent read/writes
-    cursor.execute("PRAGMA journal_mode=WAL;")
-    cursor.execute("PRAGMA synchronous=NORMAL;")
+        # Enable Write-Ahead Logging for concurrent read/writes
+        cursor.execute("PRAGMA journal_mode=WAL;")
+        cursor.execute("PRAGMA synchronous=NORMAL;")
 
-    # Create a table for our UTXOs
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS utxos (
-            txid TEXT,
-            vout INTEGER,
-            satoshi INTEGER,
-            pubkey TEXT,
-            tweak TEXT,
-            status INTEGER DEFAULT 0,
-            spending_txid TEXT,
-            block_height INTEGER,
-            block_hash TEXT,
-            PRIMARY KEY (txid, vout)
+        # Create a table for our UTXOs
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS utxos (
+                txid TEXT,
+                vout INTEGER,
+                satoshi INTEGER,
+                pubkey TEXT,
+                tweak TEXT,
+                status INTEGER DEFAULT 0,
+                spending_txid TEXT,
+                block_height INTEGER,
+                block_hash TEXT,
+                PRIMARY KEY (txid, vout)
+            )
+        ''')
+
+        # Create a table for our labels
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS labels (
+                label_index INTEGER PRIMARY KEY,
+                label_pubkey_hex TEXT,
+                label_scalar_hex TEXT
+            )
+        ''')
+
+        # Handle safe migration for existing databases
+        cursor.execute("PRAGMA table_info(utxos)")
+        cols = [c[1] for c in cursor.fetchall()]
+        try:
+            if 'status' not in cols:
+                cursor.execute("ALTER TABLE utxos ADD COLUMN status INTEGER DEFAULT 0")
+                # Map old is_spent=1 to confirmed spent (3)
+                cursor.execute("UPDATE utxos SET status = 3 WHERE is_spent = 1")
+            if 'spending_txid' not in cols:
+                cursor.execute("ALTER TABLE utxos ADD COLUMN spending_txid TEXT")
+            if 'block_height' not in cols:
+                cursor.execute("ALTER TABLE utxos ADD COLUMN block_height INTEGER")
+            if 'block_hash' not in cols:
+                cursor.execute("ALTER TABLE utxos ADD COLUMN block_hash TEXT")
+        except sqlite3.OperationalError:
+            pass
+    plugin.log(f"Database sorted and ready at {plugin.sp_db_path}")
+
+_thread_local = threading.local()
+def _get_db(plugin):
+    """
+    Returns the current thread's SQLite connection.
+
+    The first time a thread calls this function, a new connection is created
+    and stored in thread-local storage. Subsequent calls from the same thread
+    reuse that connection, while other threads automatically receive their own
+    separate connections.
+    """
+
+    # Has this thread already created a database connection?
+    if not hasattr(_thread_local, "conn"):
+        # Create a new connection for THIS thread only.
+        _thread_local.conn = sqlite3.connect(
+            plugin.sp_db_path,
+            timeout=30
         )
-    ''')
 
-    # Create a table for our labels
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS labels (
-            label_index INTEGER PRIMARY KEY,
-            label_pubkey_hex TEXT,
-            label_scalar_hex TEXT
-        )
-    ''')
-
-    # Handle safe migration for existing databases
-    cursor.execute("PRAGMA table_info(utxos)")
-    cols = [c[1] for c in cursor.fetchall()]
-    try:
-        if 'status' not in cols:
-            cursor.execute("ALTER TABLE utxos ADD COLUMN status INTEGER DEFAULT 0")
-            # Map old is_spent=1 to confirmed spent (3)
-            cursor.execute("UPDATE utxos SET status = 3 WHERE is_spent = 1")
-        if 'spending_txid' not in cols:
-            cursor.execute("ALTER TABLE utxos ADD COLUMN spending_txid TEXT")
-        if 'block_height' not in cols:
-            cursor.execute("ALTER TABLE utxos ADD COLUMN block_height INTEGER")
-        if 'block_hash' not in cols:
-            cursor.execute("ALTER TABLE utxos ADD COLUMN block_hash TEXT")
-    except sqlite3.OperationalError:
-        pass
-    conn.commit()
-    conn.close()
-    plugin.log(f"Database sorted and ready at {db_path}")
+    # Return the thread's existing connection.
+    return _thread_local.conn
 
 def _bech32_polymod(values):
     generator = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3]
@@ -132,10 +151,6 @@ def _bech32m_encode(hrp, data):
     polymod = _bech32_polymod(values + [0, 0, 0, 0, 0, 0]) ^ BECH32M_CONST
     checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
     return hrp + '1' + ''.join([BECH32M_CHARSET[d] for d in (data + checksum)])
-
-import urllib.request
-import json
-import base64
 
 def _bitcoin_rpc(plugin, method, params=None):
     """
@@ -204,7 +219,7 @@ def _tagged_hash(tag: str, msg: bytes) -> bytes:
 
 def _get_witness_stack(vin):
     witness = vin.get('txinwitness', [])
-    
+
     # Handle the "wrapped string" case from your test script
     if isinstance(witness, list):
         if len(witness) == 1 and isinstance(witness[0], str):
@@ -219,17 +234,17 @@ def _get_witness_stack(vin):
 
     if not witness_hex:
         return []
-        
+
     #   Parse the raw witness hex string into actual items
     data = bytes.fromhex(witness_hex)
     ptr = 0
     items = []
-    
+
     # The first byte is the number of stack items
     if ptr >= len(data): return []
     num_items = data[ptr]
     ptr += 1
-    
+
     for _ in range(num_items):
         if ptr >= len(data): break
         # Each item is [length byte] [data]
@@ -238,7 +253,7 @@ def _get_witness_stack(vin):
         item = data[ptr : ptr + item_len]
         items.append(item.hex())
         ptr += item_len
-        
+
     return items
 
 def _extract_pubkey(vin: dict) -> bytes:
@@ -252,7 +267,7 @@ def _extract_pubkey(vin: dict) -> bytes:
     # P2TR (Taproot)
     if prevout_spk.startswith('5120') and len(prevout_spk) == 68:
         # Key-path spend: Exactly 1 item (the signature)
-        if len(witness_stack) != 1: return None 
+        if len(witness_stack) != 1: return None
         try:
             xonly = bytes.fromhex(prevout_spk[4:])
             pubkey = b'\x02' + xonly
@@ -285,7 +300,7 @@ def _extract_pubkey(vin: dict) -> bytes:
 
                 if len(pubkey) == 33 and pubkey[0] in (0x02, 0x03):
                     return pubkey
-                
+
                 # BIP352: Uncompressed pubkeys must be ignored
                 if len(pubkey) == 65 and pubkey[0] == 0x04:
                     return None
@@ -310,12 +325,12 @@ def _extract_pubkey(vin: dict) -> bytes:
         # Extract the expected 20-byte pubkey hash from the prevout scriptPubKey
         # 76a914 <20 bytes> 88ac
         expected_pkh = bytes.fromhex(prevout_spk[6:46])
-        
+
         i = 0
         while i < len(script_sig):
             push_data = None
             opcode = script_sig[i]
-            
+
             # OP_1 to OP_PUSHDATA4 (0x01 to 0x4e)
             if 0 < opcode <= 0x4b:
                 push_len = opcode
@@ -356,14 +371,14 @@ def _extract_pubkey(vin: dict) -> bytes:
             else:
                 # Skip non-data-push opcodes (OP_IF, OP_DROP, OP_ENDIF, etc.)
                 i += 1
-            
+
             # If we found a 33-byte compressed pubkey push, hash it and verify
             if push_data and len(push_data) == 33 and push_data[0] in (0x02, 0x03):
                 import hashlib
                 sha256_hash = hashlib.sha256(push_data).digest()
                 h160 = hashlib.new('ripemd160')
                 h160.update(sha256_hash)
-                
+
                 if h160.digest() == expected_pkh:
                     return push_data
 
@@ -377,7 +392,7 @@ def _get_ecdh_point(pub_key, scalar_a, scalar_b):
     """
     # The combined scalar is (hash * priv_key) % N
     combined_scalar = (scalar_a * scalar_b) % SECP256K1_N
-    
+
     # Multiplication (Point * Scalar)
     return pub_key.multiply(combined_scalar.to_bytes(32, 'big'))
 
@@ -405,7 +420,7 @@ def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend
                     has_segwit_gt_1 = True
             except ValueError:
                 pass
-        
+
         # BIP-352 outpoint serialisation:
         # txid (little-endian) || vout (uint32 little-endian)
         txid_bytes = bytes.fromhex(vin['txid'])[::-1]
@@ -414,7 +429,7 @@ def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend
 
         if smallest_outpoint is None or outpoint < smallest_outpoint:
             smallest_outpoint = outpoint
-        
+
 
         pubkey = _extract_pubkey(vin)
         if pubkey:
@@ -472,7 +487,7 @@ def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend
             continue
 
         outputs_to_check.setdefault(x_only_key, []).append((idx, amt))
-        
+
     k = 0
     spend_point = PublicKey(spend_pub_bytes)
 
@@ -482,14 +497,14 @@ def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend
             "BIP0352/SharedSecret",
             ecdh_point.format(compressed=True) + k.to_bytes(4, 'big')
         )
-        
+
         t_k_int = int.from_bytes(t_k_bytes, 'big') % SECP256K1_N
-        
+
         # Wrap the heavy logic in this 'if'
         if t_k_int != 0:
             # t_k * G
             tweak_point = PublicKey.from_valid_secret(t_k_int.to_bytes(32, 'big'))
-            
+
             # P_k = B_spend + t_k*G
             P_k = PublicKey.combine_keys([spend_point, tweak_point])
             P_k_xonly = P_k.format(compressed=True)[1:]
@@ -526,14 +541,8 @@ def _reconcile_utxos(plugin):
     try:
         plugin.log("Starting UTXO reconciliation...")
 
-        db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
-        if not os.path.exists(db_path):
-            return
-
-        conn = sqlite3.connect(db_path, timeout=30)
-        cursor = conn.cursor()
-
-        try:
+        with _get_db(plugin) as conn:
+            cursor = conn.cursor()
             cursor.execute(
                 "SELECT txid, vout, status FROM utxos WHERE status IN (0, 2, 3)"
             )
@@ -565,26 +574,23 @@ def _reconcile_utxos(plugin):
                         )
                 except Exception as e:
                     plugin.log(f"Failed checking {txid}:{vout}: {e}")
-            conn.commit()
-        finally:
-            conn.close()
     finally:
         _reconcile_lock.release()
 
 def _get_labels(plugin):
     """Loads labels from the DB once."""
     prepared_labels = []
-    conn = sqlite3.connect(os.path.join(plugin.lightning_dir, "silentpayments.sqlite3"))
-    cursor = conn.cursor()
-    cursor.execute("SELECT label_pubkey_hex, label_scalar_hex FROM labels")
-    for pub_hex, scalar_hex in cursor.fetchall():
-        prepared_labels.append({
-            "pub": PublicKey(bytes.fromhex(pub_hex)),
-            "scalar": int.from_bytes(bytes.fromhex(scalar_hex), 'big')
-        })
-    conn.close()
-    return prepared_labels
     
+    with _get_db(plugin) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT label_pubkey_hex, label_scalar_hex FROM labels")
+        for pub_hex, scalar_hex in cursor.fetchall():
+            prepared_labels.append({
+                "pub": PublicKey(bytes.fromhex(pub_hex)),
+                "scalar": int.from_bytes(bytes.fromhex(scalar_hex), 'big')
+            })
+    return prepared_labels
+
 def _process_block(plugin, height, block_hash):
     """Fetches the block and scans it."""
     if not SCAN_PRIV or not SPEND_PUB:
@@ -598,7 +604,7 @@ def _process_block(plugin, height, block_hash):
 
     # Load labels ONCE before the block loop starts
     prepared_labels = _get_labels(plugin)
-    
+
     match_count = 0
     for tx in block_data['tx']:
         taproot_outputs = []
@@ -682,15 +688,13 @@ def _setup_node_keys(plugin):
 
 def _save_utxo(plugin, txid, vout, satoshi, pubkey, tweak_hex, block_height, block_hash):
     """Saves a matched UTXO into the database."""
-    db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute('''
-        INSERT OR IGNORE INTO utxos (txid, vout, satoshi, pubkey, tweak, status, block_height, block_hash)
-        VALUES (?, ?, ?, ?, ?, 0, ?, ?)
-    ''', (txid, vout, satoshi, pubkey, tweak_hex, block_height, block_hash))
-    conn.commit()
-    conn.close()
+
+    with _get_db(plugin) as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            INSERT OR IGNORE INTO utxos (txid, vout, satoshi, pubkey, tweak, status, block_height, block_hash)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+        ''', (txid, vout, satoshi, pubkey, tweak_hex, block_height, block_hash))
     plugin.log(f"Saved UTXO to DB: {satoshi} sats in {txid}:{vout}")
 
 def _run_rescan(plugin, start_height, end_height):
@@ -876,6 +880,7 @@ def _scan_worker(plugin):
 @plugin.init()
 def init(options, configuration, plugin, **kwargs):
     # Initialise the SQLite database
+    plugin.sp_db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
     _init_db(plugin)
 
     try:
@@ -924,17 +929,10 @@ def sp_listfunds(plugin, **kwargs):
     """
     Shows available Silent Payment UTXOs and total balance.
     """
-    db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
-
-    if not os.path.exists(db_path):
-        return {"error": "Database not found. Let the plugin initialise first."}
-
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-
-    cursor.execute("SELECT txid, vout, satoshi FROM utxos WHERE status = 0")
-    rows = cursor.fetchall()
-    conn.close()
+    with _get_db(plugin) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT txid, vout, satoshi FROM utxos WHERE status = 0")
+        rows = cursor.fetchall()
 
     outputs = []
     total_sats = 0
@@ -982,46 +980,41 @@ def sp_withdraw(plugin, destination: str, satoshi: int, feerate: str = "normal",
     Usage: lightning-cli spwithdraw <destination> <satoshi> [feerate]
     """
     satoshi = int(satoshi)
-    db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
+    with _get_db(plugin) as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute("BEGIN IMMEDIATE")
 
-    try:
-        cursor.execute("BEGIN IMMEDIATE")
+            # Build and sign the tx using our shared engine
+            signed_tx, decoded_tx, selected_utxos, estimated_fee, change_sats = _create_and_sign_tx(
+                plugin, cursor, destination, satoshi, feerate
+            )
 
-        # Build and sign the tx using our shared engine
-        signed_tx, decoded_tx, selected_utxos, estimated_fee, change_sats = _create_and_sign_tx(
-            plugin, cursor, destination, satoshi, feerate
-        )
+            txid = decoded_tx['txid']
 
-        txid = decoded_tx['txid']
+            # Mark as broadcast (status 2) and record spending txid before broadcasting
+            for u in selected_utxos:
+                cursor.execute("UPDATE utxos SET status = 2, spending_txid = ? WHERE txid = ? AND vout = ?", (txid, u[0], u[1]))
 
-        # Mark as broadcast (status 2) and record spending txid before broadcasting
-        for u in selected_utxos:
-            cursor.execute("UPDATE utxos SET status = 2, spending_txid = ? WHERE txid = ? AND vout = ?", (txid, u[0], u[1]))
-        conn.commit()
+            # Broadcast it to the mempool
+            txid_broadcast = _bitcoin_rpc(plugin, 'sendrawtransaction', [str(signed_tx)])
 
-        # Broadcast it to the mempool
-        txid_broadcast = _bitcoin_rpc(plugin, 'sendrawtransaction', [str(signed_tx)])
+            return {
+                "status": "Success! Transaction broadcasted.",
+                "txid": txid_broadcast,
+                "amount_sent": satoshi,
+                "fee_paid": estimated_fee,
+                "change_returned": change_sats
+            }
 
-        return {
-            "status": "Success! Transaction broadcasted.",
-            "txid": txid_broadcast,
-            "amount_sent": satoshi,
-            "fee_paid": estimated_fee,
-            "change_returned": change_sats
-        }
-
-    except Exception as e:
-        conn.rollback()
-        if isinstance(e, ValueError):
-            return {"error": str(e)}
-        elif isinstance(e, RuntimeError):
-            return {"error": e.args[0], "details": e.args[1] if len(e.args) > 1 else None}
-        else:
-            return {"error": str(e)}
-    finally:
-        conn.close()
+        except Exception as e:
+            conn.rollback()
+            if isinstance(e, ValueError):
+                return {"error": str(e)}
+            elif isinstance(e, RuntimeError):
+                return {"error": e.args[0], "details": e.args[1] if len(e.args) > 1 else None}
+            else:
+                return {"error": str(e)}
 
 @plugin.method("spfundchannel")
 def sp_fundchannel(plugin, node_id: str, satoshi: int, feerate: str = "normal", **kwargs):
@@ -1029,76 +1022,72 @@ def sp_fundchannel(plugin, node_id: str, satoshi: int, feerate: str = "normal", 
     Directly funds a Lightning channel using your Silent Payment UTXOs.
     Usage: lightning-cli spfundchannel <id> <amount> [fee_rate]
     """
-    satoshi = int(satoshi)
-    db_path = os.path.join(plugin.lightning_dir, "silentpayments.sqlite3")
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
+    with _get_db(plugin) as conn:
+        satoshi = int(satoshi)
+        cursor = conn.cursor()
 
-    channel_started = False
-    try:
-        # Ask CLN to start the channel open process
-        start_resp = plugin.rpc.fundchannel_start(id=node_id, amount=f"{satoshi}sats")
-        funding_address = start_resp['funding_address']
-        channel_started = True
-
-        cursor.execute("BEGIN IMMEDIATE")
-
-        # Build and sign the funding tx using our shared engine
-        signed_tx, decoded_tx, selected_utxos, estimated_fee, change_sats = _create_and_sign_tx(
-            plugin, cursor, funding_address, satoshi, feerate
-        )
-
-        # Find the exact vout index that belongs to our funding address
-        funding_vout = None
-        for vout_data in decoded_tx['vout']:
-            if vout_data['scriptPubKey'].get('address') == funding_address:
-                funding_vout = vout_data['n']
-                break
-
-        if funding_vout is None:
-            raise ValueError("Couldn't find the funding output in the raw transaction!")
-
-        txid = decoded_tx['txid']
-
-        # Construct a PSBT as required by modern CLN
-        psbt_hex = _bitcoin_rpc(plugin, 'converttopsbt', [str(signed_tx)])
-        # Tell CLN the funding transaction is locked in
-        plugin.rpc.fundchannel_complete(id=node_id, psbt=psbt_hex)
-
-        # Mark UTXOs as broadcast (status 2) with spending_txid
-        for u in selected_utxos:
-            cursor.execute("UPDATE utxos SET status = 2, spending_txid = ? WHERE txid = ? AND vout = ?", (txid, u[0], u[1]))
-        conn.commit()
-
-        # Broadcast it to the mempool post-commitment
+        channel_started = False
         try:
-            plugin.rpc.sendpsbt(psbt=psbt_hex)
-        except Exception:
-            # Fallback to direct raw broadcast if plugin.rpc.sendpsbt fails
-            txid_broadcast = _bitcoin_rpc(plugin, 'sendrawtransaction', [str(signed_tx)])
+            # Ask CLN to start the channel open process
+            start_resp = plugin.rpc.fundchannel_start(id=node_id, amount=f"{satoshi}sats")
+            funding_address = start_resp['funding_address']
+            channel_started = True
 
-        return {
-            "status": "Deadly! Channel funded directly from Silent Payments.",
-            "node_id": node_id,
-            "funding_txid": txid,
-            "satoshi": satoshi,
-            "change_returned": change_sats
-        }
+            cursor.execute("BEGIN IMMEDIATE")
 
-    except Exception as e:
-        conn.rollback()
-        # If anything broke AFTER we started the channel, cancel it so we don't hang the peer
-        if channel_started:
-            try: plugin.rpc.fundchannel_cancel(id=node_id)
-            except Exception: pass
+            # Build and sign the funding tx using our shared engine
+            signed_tx, decoded_tx, selected_utxos, estimated_fee, change_sats = _create_and_sign_tx(
+                plugin, cursor, funding_address, satoshi, feerate
+            )
 
-        if isinstance(e, ValueError):
-            return {"error": str(e)}
-        elif isinstance(e, RuntimeError):
-            return {"error": e.args[0], "details": e.args[1] if len(e.args) > 1 else None}
-        else:
-            return {"error": str(e)}
-    finally:
-        conn.close()
+            # Find the exact vout index that belongs to our funding address
+            funding_vout = None
+            for vout_data in decoded_tx['vout']:
+                if vout_data['scriptPubKey'].get('address') == funding_address:
+                    funding_vout = vout_data['n']
+                    break
+
+            if funding_vout is None:
+                raise ValueError("Couldn't find the funding output in the raw transaction!")
+
+            txid = decoded_tx['txid']
+
+            # Construct a PSBT as required by modern CLN
+            psbt_hex = _bitcoin_rpc(plugin, 'converttopsbt', [str(signed_tx)])
+            # Tell CLN the funding transaction is locked in
+            plugin.rpc.fundchannel_complete(id=node_id, psbt=psbt_hex)
+
+            # Mark UTXOs as broadcast (status 2) with spending_txid
+            for u in selected_utxos:
+                cursor.execute("UPDATE utxos SET status = 2, spending_txid = ? WHERE txid = ? AND vout = ?", (txid, u[0], u[1]))
+
+            # Broadcast it to the mempool post-commitment
+            try:
+                plugin.rpc.sendpsbt(psbt=psbt_hex)
+            except Exception:
+                # Fallback to direct raw broadcast if plugin.rpc.sendpsbt fails
+                txid_broadcast = _bitcoin_rpc(plugin, 'sendrawtransaction', [str(signed_tx)])
+
+            return {
+                "status": "Deadly! Channel funded directly from Silent Payments.",
+                "node_id": node_id,
+                "funding_txid": txid,
+                "satoshi": satoshi,
+                "change_returned": change_sats
+            }
+
+        except Exception as e:
+            conn.rollback()
+            # If anything broke AFTER we started the channel, cancel it so we don't hang the peer
+            if channel_started:
+                try: plugin.rpc.fundchannel_cancel(id=node_id)
+                except Exception: pass
+
+            if isinstance(e, ValueError):
+                return {"error": str(e)}
+            elif isinstance(e, RuntimeError):
+                return {"error": e.args[0], "details": e.args[1] if len(e.args) > 1 else None}
+            else:
+                return {"error": str(e)}
 
 plugin.run()
