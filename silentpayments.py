@@ -381,6 +381,10 @@ def _get_ecdh_point(pub_key, scalar_a, scalar_b):
     return pub_key.multiply(combined_scalar.to_bytes(32, 'big'))
 
 def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend_pub_bytes, prepared_labels):
+
+    # The maximum number of P2TR outputs that can fit into a 100kvB transaction
+    BIP352_P2TR_OUTPUTS_MAX = 2323
+
     matches = []
     input_pubkeys = []
     smallest_outpoint = None
@@ -471,7 +475,7 @@ def _calculate_silent_payment(tx_inputs, taproot_outputs, scan_priv_bytes, spend
     k = 0
     spend_point = PublicKey(spend_pub_bytes)
 
-    while outputs_to_check and k < 2323:
+    while outputs_to_check and k < BIP352_P2TR_OUTPUTS_MAX:
         # t_k = H("BIP0352/SharedSecret", ecdh_point || ser32(k))
         t_k_bytes = _tagged_hash(
             "BIP0352/SharedSecret",
@@ -782,6 +786,19 @@ def _create_and_sign_tx(plugin, cursor, destination: str, satoshi: int, feerate_
     """
     Shared helper to handle dynamic coin selection, fee estimation, and isolated signing.
     """
+
+    # Taproot (P2TR) transaction size estimations (in vbytes)
+    # Based on standard key-path spending using Schnorr signatures.
+    TAPROOT_HEADER_OVERHEAD_VBYTES = 10.5
+    TAPROOT_KEY_PATH_INPUT_VBYTES = 57.5
+    TAPROOT_OUTPUT_VBYTES = 43.0
+
+    # Taproot-specific dust limit (P2TR)
+    TAPROOT_DUST_LIMIT_SATS = 330
+
+    # Safe general fallback across all address types (Legacy P2PKH standard)
+    DUST_LIMIT_SATS = 546
+
     # Resolve the fee rate (sat/vB)
     sats_per_vb = _get_dynamic_feerate(plugin, feerate_param)
     plugin.log(f"Building tx with fee rate: {sats_per_vb} sats/vB")
@@ -800,7 +817,9 @@ def _create_and_sign_tx(plugin, cursor, destination: str, satoshi: int, feerate_
 
         num_inputs = len(selected_utxos)
         num_outputs = 2 # Destination + Change (assuming we need change)
-        estimated_vbytes = 10.5 + (num_inputs * 57.5) + (num_outputs * 43)
+        estimated_vbytes = TAPROOT_HEADER_OVERHEAD_VBYTES + \
+                           (num_inputs * TAPROOT_KEY_PATH_INPUT_VBYTES) + \
+                           (num_outputs * TAPROOT_OUTPUT_VBYTES)
         estimated_fee = int(estimated_vbytes * sats_per_vb)
 
         if gathered_sats >= satoshi + estimated_fee:
@@ -815,7 +834,7 @@ def _create_and_sign_tx(plugin, cursor, destination: str, satoshi: int, feerate_
     inputs = [{"txid": u[0], "vout": u[1]} for u in selected_utxos]
     outputs = {destination: satoshi / 100_000_000}  # bitcoin-cli expects BTC
 
-    if change_sats > 546:  # Dust limit
+    if change_sats > DUST_LIMIT_SATS:
         # Send change back to CLN internal wallet
         change_addr = plugin.rpc.newaddr()['bech32']
         outputs[change_addr] = change_sats / 100_000_000
